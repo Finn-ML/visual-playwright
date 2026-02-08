@@ -162,6 +162,64 @@ node scripts/vp.mjs eval "window.testData = {user: 'finn', loggedIn: true}; 'sto
 node scripts/vp.mjs eval "window.testData.loggedIn"  # → true (persists!)
 ```
 
+### Assert Commands
+
+Validate page state after actions — assertions throw errors (exit code 1) on failure, making them safe for CI and scripts:
+
+```bash
+# Assert page contains text
+node scripts/vp.mjs assert text "Welcome back"
+
+# Assert URL contains path
+node scripts/vp.mjs assert url "/dashboard"
+
+# Assert page title
+node scripts/vp.mjs assert title "Home"
+
+# Assert element exists
+node scripts/vp.mjs assert element ".user-avatar"
+```
+
+### Wait for URL Changes
+
+After clicking a link that triggers client-side navigation:
+
+```bash
+node scripts/vp.mjs click "text=Dashboard"
+node scripts/vp.mjs waiturl "/dashboard"   # waits for URL to contain /dashboard
+node scripts/vp.mjs waiturl "**/dashboard**"  # glob pattern also works
+```
+
+### Reload Page
+
+```bash
+node scripts/vp.mjs reload --screenshot shots/after-reload.png
+```
+
+### Script Files
+
+Run a sequence of commands from a file:
+
+```bash
+node scripts/vp.mjs --file tests/login-flow.txt --session e2e
+```
+
+Script file format (`tests/login-flow.txt`):
+```
+# Login test script
+# Lines starting with # are comments
+
+goto "http://localhost:3000/login"
+fill "#email" "test@example.com"
+fill "#password" "secret123"
+click "text=Sign In" --screenshot shots/login-submit.png
+waiturl "/dashboard"
+assert text "Welcome back"
+assert element ".user-avatar"
+screenshot shots/dashboard.png
+close
+```
+
 ### Multiple Parallel Sessions
 
 For running multiple browsers (e.g., testing 3 worktrees on different ports), use the `--session` flag:
