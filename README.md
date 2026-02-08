@@ -16,6 +16,8 @@ The missing middle ground between Claude in Chrome (visual but slow, single-inst
 | Deterministic tests | ❌ | ✅ | ✅ |
 | Works with Agent Teams | ❌ | ✅ | ✅ |
 
+**File upload testing** — generate test PNGs, PDFs, fetch stock photos (Pexels), upload to file inputs
+
 ## Quick Start
 
 ```bash
@@ -60,6 +62,10 @@ Copy the `SKILL.md` and `scripts/` folder into your project's `.claude/skills/` 
 | `html [selector]` | Get innerHTML |
 | `attrs <selector>` | Get element attributes |
 | `screenshot <path>` | Take screenshot |
+| `upload <sel> <file...>` | Upload files to input |
+| `makeimg <path> [w] [h] [color]` | Generate test PNG |
+| `makepdf <path> [text]` | Generate test PDF |
+| `stock <query> [path]` | Fetch Pexels stock photo |
 | `close` | End session |
 | `status` | Check session |
 

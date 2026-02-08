@@ -294,6 +294,102 @@ Teammate 3 (settings, port 3003):
 No Chrome extension needed. No conflicts. Full visual awareness.
 ```
 
+## File Upload Testing
+
+VP includes built-in tools for generating test files and uploading them to file inputs — no manual file prep needed.
+
+### Upload Files
+
+The `upload` command uses Playwright's `setInputFiles()` API, which works on any `<input type="file">` element:
+
+```bash
+# Upload a single file
+node scripts/vp.mjs upload "input[type=file]" path/to/photo.jpg
+
+# Upload multiple files (multi-file input)
+node scripts/vp.mjs upload "#documents" doc1.pdf doc2.pdf doc3.pdf
+
+# Upload with text selector
+node scripts/vp.mjs upload "text=Choose File" invoice.pdf
+```
+
+### Generate Test Images (Zero Dependencies)
+
+Create PNG test images instantly — no API key or external packages needed:
+
+```bash
+# Default: 800×600 indigo gradient
+node scripts/vp.mjs makeimg test/photo.png
+
+# Custom size
+node scripts/vp.mjs makeimg test/banner.png 1200 400
+
+# Custom color (hex)
+node scripts/vp.mjs makeimg test/red.png 400 300 "#FF0000"
+```
+
+### Generate Test PDFs
+
+Create PDF test documents — uses pdfkit if installed, falls back to minimal PDF generation with zero deps:
+
+```bash
+# Default test document
+node scripts/vp.mjs makepdf test/document.pdf
+
+# Custom content
+node scripts/vp.mjs makepdf test/report.pdf "Property Inspection Report - 123 Main St"
+```
+
+For richer PDFs: `npm install pdfkit` — VP will automatically use it for formatted output with headers, body text, and timestamps.
+
+### Fetch Stock Photos (Pexels)
+
+Grab royalty-free stock photos for realistic upload testing:
+
+```bash
+# Set your free API key (get one at pexels.com/api/new)
+export VP_PEXELS_KEY="your-key-here"
+
+# Fetch a landscape photo
+node scripts/vp.mjs stock "house exterior" shots/house.jpg
+
+# Specify size: small, medium, large, original
+node scripts/vp.mjs stock "modern kitchen" shots/kitchen.jpg --size large
+```
+
+### Complete Upload Workflow
+
+```bash
+# 1. Generate or fetch test files
+node scripts/vp.mjs stock "property photo" test/photo.jpg
+node scripts/vp.mjs makepdf test/inspection.pdf "Property Inspection Report"
+node scripts/vp.mjs makeimg test/floorplan.png 1000 800 "#2563EB"
+
+# 2. Navigate to the upload page
+node scripts/vp.mjs goto "http://localhost:3000/upload" --screenshot shots/01-upload-page.png
+
+# 3. Upload files
+node scripts/vp.mjs upload "#photo-input" test/photo.jpg --screenshot shots/02-photo-uploaded.png
+node scripts/vp.mjs upload "#document-input" test/inspection.pdf --screenshot shots/03-doc-uploaded.png
+
+# 4. Verify
+node scripts/vp.mjs assert text "photo.jpg"
+node scripts/vp.mjs assert text "inspection.pdf"
+node scripts/vp.mjs click "text=Submit" --screenshot shots/04-submitted.png
+```
+
+This also works in script files:
+
+```
+# tests/upload-flow.txt
+goto "http://localhost:3000/upload"
+upload "#photo-input" test/photo.jpg --screenshot shots/photo-uploaded.png
+upload "#doc-input" test/report.pdf
+assert text "2 files selected"
+click "text=Upload" --screenshot shots/upload-done.png
+assert text "Upload successful"
+```
+
 ## Configuration Options
 
 The helper accepts environment variables for customisation:
