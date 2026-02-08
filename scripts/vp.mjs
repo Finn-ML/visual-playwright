@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Visual Playwright (vp.mjs) v0.3.0
+ * Visual Playwright (vp.mjs) v0.3.1
  * 
  * DAEMON ARCHITECTURE: A background server holds the browser + page in memory.
  * CLI commands talk to it over HTTP. This means:
@@ -56,6 +56,13 @@ const fpIdx = commandArgs.indexOf('--fullpage');
 if (fpIdx !== -1) {
   fullPage = true;
   commandArgs.splice(fpIdx, 1);
+}
+
+let scriptFile = null;
+const fileIdx = commandArgs.indexOf('--file');
+if (fileIdx !== -1) {
+  scriptFile = commandArgs[fileIdx + 1];
+  commandArgs.splice(fileIdx, 2);
 }
 
 const command = commandArgs[0];
@@ -135,7 +142,17 @@ if (command === '__daemon') {
         const actualUrl = page.url();
         const bodyLen = await page.evaluate(() => document.body?.innerHTML?.length || 0);
         const elCount = await page.evaluate(() => document.body?.querySelectorAll('*').length || 0);
-        return `🌐 Navigated to: ${actualUrl}\n   DOM: ${elCount} elements, ${bodyLen} chars`;
+        let warning = '';
+        try {
+          const target = new URL(url);
+          const actual = new URL(actualUrl);
+          if (actual.href === 'about:blank') {
+            warning = '\n   ⚠️  Navigation failed: page is about:blank';
+          } else if (target.pathname !== '/' && actual.pathname !== target.pathname && !actual.pathname.startsWith(target.pathname)) {
+            warning = `\n   ⚠️  URL mismatch: expected ${target.pathname}, got ${actual.pathname}`;
+          }
+        } catch { /* URL parsing failed */ }
+        return `🌐 Navigated to: ${actualUrl}\n   DOM: ${elCount} elements, ${bodyLen} chars${warning}`;
       }
       case 'click': {
         const selector = cmdArgs[0];
@@ -213,6 +230,50 @@ if (command === '__daemon') {
         const result = await page.evaluate(expression);
         return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
       }
+      case 'waiturl': {
+        const pattern = cmdArgs[0];
+        if (!pattern) throw new Error('Usage: waiturl <pattern>');
+        const glob = pattern.includes('*') ? pattern : `**${pattern}**`;
+        await page.waitForURL(glob);
+        return `✅ URL matched: ${page.url()}`;
+      }
+
+      case 'assert': {
+        const type = cmdArgs[0];
+        const expected = cmdArgs.slice(1).join(' ');
+        if (!type || !expected) throw new Error('Usage: assert <text|url|title|element> <expected>');
+        switch (type) {
+          case 'text': {
+            const bodyText = await page.innerText('body');
+            if (bodyText.includes(expected)) return `✅ PASS: Page contains "${expected}"`;
+            throw new Error(`ASSERT FAILED: Page does not contain "${expected}"`);
+          }
+          case 'url': {
+            const url = page.url();
+            if (url.includes(expected)) return `✅ PASS: URL contains "${expected}" (${url})`;
+            throw new Error(`ASSERT FAILED: URL "${url}" does not contain "${expected}"`);
+          }
+          case 'title': {
+            const title = await page.title();
+            if (title.includes(expected)) return `✅ PASS: Title contains "${expected}" (${title})`;
+            throw new Error(`ASSERT FAILED: Title "${title}" does not contain "${expected}"`);
+          }
+          case 'element': {
+            const count = await page.locator(expected).count();
+            if (count > 0) return `✅ PASS: Element "${expected}" exists (${count} found)`;
+            throw new Error(`ASSERT FAILED: Element "${expected}" not found`);
+          }
+          default:
+            throw new Error(`Unknown assert type: ${type}. Use: text, url, title, element`);
+        }
+      }
+
+      case 'reload': {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await waitForSPAHydration();
+        return `🔄 Reloaded: ${page.url()}`;
+      }
+
       case 'screenshot': {
         const path = cmdArgs[0];
         const isFullPage = cmdArgs.includes('--fullpage');
@@ -222,7 +283,7 @@ if (command === '__daemon') {
         return `📸 Screenshot saved: ${path}`;
       }
       case 'status': {
-        return `✅ Daemon running. Page URL: ${page.url()}`;
+        return `✅ Daemon running | URL: ${page.url()} | Session: ${configJson.browser}`;
       }
       case 'close': {
         await browser.close();
@@ -336,22 +397,78 @@ async function sendCommand(port, action, cmdArgs, screenshot, isFullPage) {
   return data;
 }
 
+function parseCommandLine(line) {
+  const parts = [];
+  let current = '';
+  let inQuote = null;
+  for (const char of line) {
+    if (inQuote) {
+      if (char === inQuote) { inQuote = null; } else { current += char; }
+    } else if (char === '"' || char === "'") {
+      inQuote = char;
+    } else if (char === ' ') {
+      if (current) { parts.push(current); current = ''; }
+    } else { current += char; }
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+async function runScriptFile(filePath) {
+  if (!existsSync(filePath)) { console.error(`❌ Script not found: ${filePath}`); process.exit(1); }
+  const lines = readFileSync(filePath, 'utf-8').split('\n')
+    .map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('//'));
+
+  const port = await getOrStartDaemon();
+  let lineNum = 0;
+
+  for (const line of lines) {
+    lineNum++;
+    const parts = parseCommandLine(line);
+    if (parts.length === 0) continue;
+    const action = parts[0];
+    const args = parts.slice(1);
+
+    let ss = null, fp = false;
+    const ssI = args.indexOf('--screenshot');
+    if (ssI !== -1) { ss = args[ssI + 1]; args.splice(ssI, 2); }
+    const fpI = args.indexOf('--fullpage');
+    if (fpI !== -1) { fp = true; args.splice(fpI, 1); }
+
+    console.log(`\n[${lineNum}/${lines.length}] ${line}`);
+    try {
+      const data = await sendCommand(port, action, args, ss, fp);
+      if (data.result) console.log(data.result);
+      if (data.screenshot) console.log(data.screenshot);
+    } catch (err) {
+      console.error(`❌ Line ${lineNum} failed: ${err.message}`);
+      process.exit(1);
+    }
+  }
+  console.log(`\n✅ Script completed: ${lineNum} commands.`);
+}
+
 async function main() {
+  if (scriptFile) { await runScriptFile(scriptFile); return; }
+
   if (!command) {
-    console.log(`Visual Playwright v0.3.0 — Hybrid browser automation for Claude Code
+    console.log(`Visual Playwright v0.3.1 — Hybrid browser automation for Claude Code
 
 DAEMON ARCHITECTURE: Page context persists across all commands.
 
-Usage: node vp.mjs [--session name] <command> [args] [--screenshot path]
+Usage: node vp.mjs [--session name] <command> [args] [--screenshot path] [--fullpage]
+       node vp.mjs --file <script.txt> [--session name]
 
 Commands:
   goto <url>              Navigate (SPA-aware)    click <selector>          Click element
   fill <selector> <val>   Fill input              type <text>               Type keys
   select <sel> <val>      Select option           scroll <dir> [px]         Scroll
-  wait <selector>         Wait for element        text [selector]           Get text
-  title                   Page title              url                       Current URL
-  eval <expr>             Run JS (persists!)      html [sel]                innerHTML
-  attrs <selector>        Element attributes      screenshot <path>         Screenshot
+  wait <selector>         Wait for element        waiturl <pattern>         Wait for URL
+  text [selector]         Get text                title                     Page title
+  url                     Current URL             eval <expr>               Run JS (persists!)
+  html [sel]              innerHTML               attrs <selector>          Element attributes
+  assert <type> <expect>  Validate (text/url/title/element)
+  reload                  Reload page             screenshot <path>         Screenshot
   close                   Stop daemon             status                    Check daemon
 
 Selectors: CSS | text=Sign In | role=button[name="X"] | button:has-text('X')`);
