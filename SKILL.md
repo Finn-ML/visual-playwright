@@ -93,16 +93,38 @@ node scripts/vp.mjs screenshot shots/fullpage.png --fullpage
 node scripts/vp.mjs close
 ```
 
-### Important: Session Persistence
+### Important: Daemon Architecture (v0.3.0)
 
-The helper uses a **persistent browser session** via a WebSocket connection file (`.vp-session.json`). This means:
+The helper runs a **persistent background daemon** that holds the browser and page in memory. The CLI sends commands to it over HTTP. This means:
 
-- The first command launches a browser and saves the connection info
-- Subsequent commands reuse the same browser and page
-- Navigation state, cookies, and auth persist across commands
-- Run `node scripts/vp.mjs close` to clean up when done
-- If the session goes stale, delete `.vp-session*.json` and it will start fresh
-- The session automatically tracks which page is active (avoids the about:blank bug)
+- **Page context persists** — JS variables, cookies, DOM mutations, and auth state survive between commands. `eval "window.x = 42"` followed by `eval "window.x"` returns `42`.
+- **No reconnection bugs** — the same process holds the same page object. No about:blank issues.
+- The first command auto-starts the daemon. Use `close` to stop it.
+- Session info is stored in `.vp-session.json` (daemon port + PID).
+- If the daemon dies, the next command auto-restarts it.
+
+### Selector Types
+
+All commands that take a selector support multiple formats:
+
+```bash
+# CSS selectors (standard)
+node scripts/vp.mjs click "button.submit"
+node scripts/vp.mjs click "#login-btn"
+node scripts/vp.mjs click "[data-testid='login']"
+
+# Text selectors — find elements by visible text
+node scripts/vp.mjs click "text=Sign In"
+node scripts/vp.mjs click "text=Submit Order"
+
+# Role selectors — find by ARIA role
+node scripts/vp.mjs click "role=button[name=\"Submit\"]"
+node scripts/vp.mjs click "role=link[name=\"Home\"]"
+
+# :has-text() — CSS selector filtered by text content
+node scripts/vp.mjs click "button:has-text('Submit')"
+node scripts/vp.mjs click "a:has-text('Login')"
+```
 
 ### SPA / React / Vite Hydration
 
@@ -134,6 +156,10 @@ node scripts/vp.mjs attrs "button.submit"
 
 # Get text content of a specific element (not full page)
 node scripts/vp.mjs text ".error-message"
+
+# Eval with persistent state
+node scripts/vp.mjs eval "window.testData = {user: 'finn', loggedIn: true}; 'stored'"
+node scripts/vp.mjs eval "window.testData.loggedIn"  # → true (persists!)
 ```
 
 ### Multiple Parallel Sessions

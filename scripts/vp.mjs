@@ -1,37 +1,30 @@
 #!/usr/bin/env node
 
 /**
- * Visual Playwright (vp.mjs) v0.2.0
+ * Visual Playwright (vp.mjs) v0.3.0
  * 
- * A persistent browser automation helper for Claude Code.
- * Combines Playwright's speed with visual screenshot feedback.
+ * DAEMON ARCHITECTURE: A background server holds the browser + page in memory.
+ * CLI commands talk to it over HTTP. This means:
+ *   - Page context (JS variables, cookies, DOM state) persists across commands
+ *   - No reconnection = no about:blank bug
+ *   - Playwright locator API available (text selectors, role selectors, etc.)
  * 
- * Usage: node scripts/vp.mjs [--session name] <command> [args] [--screenshot path] [--fullpage]
+ * Usage:
+ *   node vp.mjs [--session name] <command> [args] [--screenshot path] [--fullpage]
  * 
- * Commands:
- *   goto <url>                    Navigate to URL (waits for SPA hydration)
- *   click <selector>              Click an element
- *   fill <selector> <value>       Fill an input field
- *   type <text>                   Type into focused element
- *   select <selector> <value>     Select dropdown option
- *   scroll <direction> [pixels]   Scroll up/down/left/right
- *   wait <selector>               Wait for element to appear
- *   text [selector]               Get text content (default: body)
- *   title                         Get page title
- *   url                           Get current URL
- *   eval <expression>             Evaluate JS in page context
- *   html [selector]               Get innerHTML (default: body)
- *   attrs <selector>              Get element attributes
- *   screenshot <path> [--fullpage] Take a screenshot
- *   close                         Close browser session
- *   status                        Check if session is alive
+ * Lifecycle:
+ *   First command auto-starts the daemon. Use `close` to stop it.
  */
 
 import { chromium, firefox, webkit, devices } from 'playwright';
 import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync } from 'fs';
 import { dirname, resolve } from 'path';
+import { createServer } from 'http';
+import { spawn } from 'child_process';
+import { fileURLToPath } from 'url';
 
-// --- Config from env ---
+const __filename = fileURLToPath(import.meta.url);
+
 const CONFIG = {
   browser: process.env.VP_BROWSER || 'chromium',
   headless: process.env.VP_HEADLESS !== 'false',
@@ -41,7 +34,6 @@ const CONFIG = {
   device: process.env.VP_DEVICE || null,
 };
 
-// --- Parse args ---
 const args = process.argv.slice(2);
 let sessionName = 'default';
 let commandArgs = [...args];
@@ -73,389 +65,324 @@ const sessionFile = sessionName === 'default'
   ? '.vp-session.json'
   : `.vp-session-${sessionName}.json`;
 
-// --- Session management ---
+// ============================================================
+// DAEMON MODE
+// ============================================================
 
-function getSessionInfo() {
-  try {
-    if (existsSync(sessionFile)) {
-      return JSON.parse(readFileSync(sessionFile, 'utf-8'));
+if (command === '__daemon') {
+  const port = parseInt(commandArgsRest[0]);
+  const configJson = commandArgsRest[1] ? JSON.parse(commandArgsRest[1]) : CONFIG;
+
+  let browser, context, page;
+
+  async function initBrowser() {
+    const browserTypes = { chromium, firefox, webkit };
+    const browserType = browserTypes[configJson.browser] || chromium;
+    browser = await browserType.launch({ headless: configJson.headless });
+    let contextOptions = {
+      viewport: { width: configJson.width, height: configJson.height },
+    };
+    if (configJson.device && devices[configJson.device]) {
+      contextOptions = { ...devices[configJson.device] };
     }
-  } catch { /* corrupted */ }
-  return null;
-}
-
-function saveSessionInfo(info) {
-  writeFileSync(sessionFile, JSON.stringify(info, null, 2));
-}
-
-function clearSession() {
-  try { if (existsSync(sessionFile)) unlinkSync(sessionFile); } catch { /* ignore */ }
-}
-
-function getBrowserType() {
-  switch (CONFIG.browser) {
-    case 'firefox': return firefox;
-    case 'webkit': return webkit;
-    default: return chromium;
-  }
-}
-
-/**
- * Find the active page — the one that ISN'T about:blank.
- * Falls back to the last page if all are blank.
- */
-function findActivePage(pages) {
-  if (pages.length === 0) return null;
-  const navigated = pages.find(p => p.url() !== 'about:blank');
-  return navigated || pages[pages.length - 1];
-}
-
-async function launchBrowser() {
-  const browserType = getBrowserType();
-
-  const server = await browserType.launchServer({
-    headless: CONFIG.headless,
-  });
-
-  const wsEndpoint = server.wsEndpoint();
-  const browser = await browserType.connect(wsEndpoint);
-
-  let contextOptions = {
-    viewport: { width: CONFIG.width, height: CONFIG.height },
-  };
-
-  if (CONFIG.device && devices[CONFIG.device]) {
-    contextOptions = { ...devices[CONFIG.device] };
+    context = await browser.newContext(contextOptions);
+    page = await context.newPage();
+    page.setDefaultTimeout(configJson.timeout);
   }
 
-  const context = await browser.newContext(contextOptions);
-  const page = await context.newPage();
-  page.setDefaultTimeout(CONFIG.timeout);
-
-  // Kill any stale blank pages from auto-creation
-  for (const p of context.pages()) {
-    if (p !== page && p.url() === 'about:blank') {
-      await p.close().catch(() => {});
+  function resolveLocator(selector) {
+    if (selector.startsWith('text=')) {
+      return page.getByText(selector.slice(5));
     }
-  }
-
-  saveSessionInfo({
-    wsEndpoint,
-    sessionName,
-    browser: CONFIG.browser,
-    startedAt: new Date().toISOString(),
-  });
-
-  return { browser, context, page, server };
-}
-
-async function connectToSession() {
-  const info = getSessionInfo();
-  if (!info) return null;
-
-  try {
-    const browserType = getBrowserType();
-    const browser = await browserType.connect(info.wsEndpoint);
-    const contexts = browser.contexts();
-
-    if (contexts.length === 0) {
-      clearSession();
-      return null;
-    }
-
-    const context = contexts[0];
-    const pages = context.pages();
-
-    // KEY FIX: find the page that was actually navigated, not about:blank
-    let page = findActivePage(pages);
-
-    if (!page) {
-      page = await context.newPage();
-    }
-
-    page.setDefaultTimeout(CONFIG.timeout);
-
-    // Debug: log what page we connected to
-    const url = page.url();
-    if (url === 'about:blank' && pages.length > 1) {
-      for (const p of pages) {
-        if (p.url() !== 'about:blank') {
-          page = p;
-          page.setDefaultTimeout(CONFIG.timeout);
-          break;
-        }
+    if (selector.startsWith('role=')) {
+      const match = selector.match(/^role=(\w+)(?:\[name="(.+)"\])?$/);
+      if (match) {
+        const opts = match[2] ? { name: match[2] } : {};
+        return page.getByRole(match[1], opts);
       }
     }
-
-    return { browser, context, page, server: null };
-  } catch (e) {
-    clearSession();
-    return null;
-  }
-}
-
-async function getOrCreateSession() {
-  let session = await connectToSession();
-  if (session) return session;
-  return await launchBrowser();
-}
-
-// --- SPA-aware navigation ---
-
-async function waitForSPAHydration(page, timeoutMs = 10000) {
-  try {
-    await page.waitForFunction(() => {
-      const body = document.body;
-      if (!body) return false;
-      const text = body.innerText?.trim() || '';
-      const childCount = body.querySelectorAll('*').length;
-      return text.length > 10 || childCount > 5;
-    }, { timeout: timeoutMs });
-  } catch {
-    // Timeout OK — page might be intentionally sparse
-  }
-  await page.waitForTimeout(500);
-}
-
-// --- Screenshot helper ---
-
-async function takeScreenshot(page, path, fullPage = false) {
-  const dir = dirname(resolve(path));
-  mkdirSync(dir, { recursive: true });
-  await page.screenshot({ path: resolve(path), fullPage });
-  console.log(`📸 Screenshot saved: ${path}`);
-}
-
-// --- Command handlers ---
-
-async function handleCommand() {
-  if (!command) {
-    console.log(`Visual Playwright v0.2.0 — Hybrid browser automation for Claude Code
-
-Usage: node vp.mjs [--session name] <command> [args] [--screenshot path]
-
-Commands:
-  goto <url>                    Navigate to URL (SPA-aware)
-  click <selector>              Click an element  
-  fill <selector> <value>       Fill an input field
-  type <text>                   Type into focused element
-  select <selector> <value>     Select dropdown option
-  scroll <direction> [pixels]   Scroll up/down/left/right
-  wait <selector>               Wait for element to appear
-  text [selector]               Get text content (default: body)
-  title                         Get page title
-  url                           Get current URL
-  eval <expression>             Run JS in page context
-  html [selector]               Get innerHTML (default: body)
-  attrs <selector>              Get element attributes
-  screenshot <path> [--fullpage] Take a screenshot
-  close                         Close browser session
-  status                        Check session status
-
-Options:
-  --session <n>              Named session (for parallel browsers)
-  --screenshot <path>           Screenshot after command
-  --fullpage                    Full page screenshot
-
-Env vars:
-  VP_BROWSER=chromium|firefox|webkit  (default: chromium)
-  VP_HEADLESS=true|false              (default: true)
-  VP_WIDTH=1280 VP_HEIGHT=720         Viewport size
-  VP_TIMEOUT=30000                    Timeout in ms
-  VP_DEVICE="iPhone 13"               Device emulation`);
-    process.exit(0);
-  }
-
-  // --- Close ---
-  if (command === 'close') {
-    const session = await connectToSession();
-    if (session) {
-      try {
-        if (session.server) await session.server.close();
-        else await session.browser.close();
-      } catch { /* ignore */ }
+    if (selector.includes(':has-text(')) {
+      const match = selector.match(/^(.+?):has-text\(['"](.+?)['"]\)$/);
+      if (match) {
+        return page.locator(match[1]).filter({ hasText: match[2] });
+      }
     }
-    clearSession();
-    console.log(`🔒 Session "${sessionName}" closed.`);
-    return;
+    return page.locator(selector);
   }
 
-  // --- Status ---
-  if (command === 'status') {
-    const session = await connectToSession();
-    if (session) {
-      const pages = session.context.pages();
-      const urls = pages.map(p => p.url());
-      console.log(`✅ Session "${sessionName}" is active.`);
-      console.log(`   Pages (${pages.length}): ${urls.join(', ')}`);
-      console.log(`   Active: ${findActivePage(pages)?.url() || 'none'}`);
-    } else {
-      console.log(`❌ Session "${sessionName}" is not active.`);
-    }
-    return;
+  async function waitForSPAHydration(timeoutMs = 10000) {
+    try {
+      await page.waitForFunction(() => {
+        const body = document.body;
+        if (!body) return false;
+        const text = body.innerText?.trim() || '';
+        const childCount = body.querySelectorAll('*').length;
+        return text.length > 10 || childCount > 5;
+      }, { timeout: timeoutMs });
+    } catch {}
+    await page.waitForTimeout(500);
   }
 
-  // All other commands need a session
-  const { browser, context, page, server } = await getOrCreateSession();
+  async function handleRequest(cmd) {
+    const { action, args: cmdArgs } = cmd;
 
-  try {
-    switch (command) {
+    switch (action) {
       case 'goto': {
-        const url = commandArgsRest[0];
+        const url = cmdArgs[0];
         if (!url) throw new Error('Usage: goto <url>');
         await page.goto(url, { waitUntil: 'domcontentloaded' });
-        await waitForSPAHydration(page);
+        await waitForSPAHydration();
         const actualUrl = page.url();
-        console.log(`🌐 Navigated to: ${actualUrl}`);
         const bodyLen = await page.evaluate(() => document.body?.innerHTML?.length || 0);
         const elCount = await page.evaluate(() => document.body?.querySelectorAll('*').length || 0);
-        console.log(`   DOM: ${elCount} elements, ${bodyLen} chars`);
-        break;
+        return `🌐 Navigated to: ${actualUrl}\n   DOM: ${elCount} elements, ${bodyLen} chars`;
       }
-
       case 'click': {
-        const selector = commandArgsRest[0];
+        const selector = cmdArgs[0];
         if (!selector) throw new Error('Usage: click <selector>');
-        await page.click(selector);
+        await resolveLocator(selector).click();
         await page.waitForTimeout(300);
-        console.log(`🖱️  Clicked: ${selector}`);
-        break;
+        return `🖱️  Clicked: ${selector}`;
       }
-
       case 'fill': {
-        const selector = commandArgsRest[0];
-        const value = commandArgsRest.slice(1).join(' ');
+        const selector = cmdArgs[0];
+        const value = cmdArgs.slice(1).join(' ');
         if (!selector || value === '') throw new Error('Usage: fill <selector> <value>');
-        await page.fill(selector, value);
-        console.log(`✏️  Filled "${selector}" with "${value}"`);
-        break;
+        await resolveLocator(selector).fill(value);
+        return `✏️  Filled "${selector}" with "${value}"`;
       }
-
       case 'type': {
-        const text = commandArgsRest.join(' ');
+        const text = cmdArgs.join(' ');
         if (!text) throw new Error('Usage: type <text>');
         await page.keyboard.type(text);
-        console.log(`⌨️  Typed: "${text}"`);
-        break;
+        return `⌨️  Typed: "${text}"`;
       }
-
       case 'select': {
-        const selector = commandArgsRest[0];
-        const value = commandArgsRest.slice(1).join(' ');
+        const selector = cmdArgs[0];
+        const value = cmdArgs.slice(1).join(' ');
         if (!selector || !value) throw new Error('Usage: select <selector> <value>');
-        await page.selectOption(selector, value);
-        console.log(`📋 Selected "${value}" in ${selector}`);
-        break;
+        await resolveLocator(selector).selectOption(value);
+        return `📋 Selected "${value}" in ${selector}`;
       }
-
       case 'scroll': {
-        const direction = commandArgsRest[0] || 'down';
-        const pixels = parseInt(commandArgsRest[1]) || 500;
-        const scrollMap = {
-          down: [0, pixels],
-          up: [0, -pixels],
-          right: [pixels, 0],
-          left: [-pixels, 0],
-        };
+        const direction = cmdArgs[0] || 'down';
+        const pixels = parseInt(cmdArgs[1]) || 500;
+        const scrollMap = { down: [0, pixels], up: [0, -pixels], right: [pixels, 0], left: [-pixels, 0] };
         const [x, y] = scrollMap[direction] || [0, pixels];
         await page.mouse.wheel(x, y);
         await page.waitForTimeout(300);
-        console.log(`📜 Scrolled ${direction} ${pixels}px`);
-        break;
+        return `📜 Scrolled ${direction} ${pixels}px`;
       }
-
       case 'wait': {
-        const selector = commandArgsRest[0];
+        const selector = cmdArgs[0];
         if (!selector) throw new Error('Usage: wait <selector>');
-        await page.waitForSelector(selector, { state: 'visible' });
-        console.log(`✅ Element visible: ${selector}`);
-        break;
+        await resolveLocator(selector).waitFor({ state: 'visible' });
+        return `✅ Element visible: ${selector}`;
       }
-
       case 'text': {
-        const selector = commandArgsRest[0] || 'body';
-        const text = await page.innerText(selector);
-        console.log(text);
-        break;
+        const selector = cmdArgs[0] || 'body';
+        return await resolveLocator(selector).innerText();
       }
-
       case 'title': {
-        const title = await page.title();
-        console.log(`📄 Title: ${title}`);
-        break;
+        return `📄 Title: ${await page.title()}`;
       }
-
       case 'url': {
-        console.log(page.url());
-        break;
+        return page.url();
       }
-
       case 'html': {
-        const selector = commandArgsRest[0] || 'body';
-        const html = await page.innerHTML(selector);
-        console.log(html);
-        break;
+        const selector = cmdArgs[0] || 'body';
+        return await resolveLocator(selector).innerHTML();
       }
-
       case 'attrs': {
-        const selector = commandArgsRest[0];
+        const selector = cmdArgs[0];
         if (!selector) throw new Error('Usage: attrs <selector>');
         const attrs = await page.evaluate((sel) => {
           const el = document.querySelector(sel);
           if (!el) return null;
           const result = {};
-          for (const attr of el.attributes) {
-            result[attr.name] = attr.value;
-          }
+          for (const attr of el.attributes) { result[attr.name] = attr.value; }
           result._tag = el.tagName.toLowerCase();
           result._text = el.textContent?.slice(0, 200);
           return result;
         }, selector);
-        if (attrs) {
-          console.log(JSON.stringify(attrs, null, 2));
-        } else {
-          console.log(`❌ No element found: ${selector}`);
-        }
-        break;
+        return attrs ? JSON.stringify(attrs, null, 2) : `❌ No element found: ${selector}`;
       }
-
       case 'eval': {
-        const expression = commandArgsRest.join(' ');
+        const expression = cmdArgs.join(' ');
         if (!expression) throw new Error('Usage: eval <expression>');
         const result = await page.evaluate(expression);
-        if (typeof result === 'string') {
-          console.log(result);
-        } else {
-          console.log(JSON.stringify(result, null, 2));
-        }
-        break;
+        return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
       }
-
       case 'screenshot': {
-        const path = commandArgsRest[0];
+        const path = cmdArgs[0];
+        const isFullPage = cmdArgs.includes('--fullpage');
         if (!path) throw new Error('Usage: screenshot <path>');
-        await takeScreenshot(page, path, fullPage);
-        break;
+        mkdirSync(dirname(resolve(path)), { recursive: true });
+        await page.screenshot({ path: resolve(path), fullPage: isFullPage });
+        return `📸 Screenshot saved: ${path}`;
       }
-
+      case 'status': {
+        return `✅ Daemon running. Page URL: ${page.url()}`;
+      }
+      case 'close': {
+        await browser.close();
+        return '__SHUTDOWN__';
+      }
       default:
-        console.error(`❌ Unknown command: ${command}`);
-        console.error('Run without arguments to see usage.');
-        process.exit(1);
+        throw new Error(`Unknown action: ${action}`);
     }
+  }
 
-    // Post-command screenshot if requested
-    if (screenshotPath) {
-      await takeScreenshot(page, screenshotPath, fullPage);
-    }
+  await initBrowser();
 
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST') { res.writeHead(405); res.end('Method not allowed'); return; }
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', async () => {
+      try {
+        const cmd = JSON.parse(body);
+        const postScreenshot = cmd.screenshot;
+        const postFullPage = cmd.fullPage || false;
+        const result = await handleRequest(cmd);
+        if (result === '__SHUTDOWN__') {
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, result: '🔒 Session closed.' }));
+          setTimeout(() => process.exit(0), 100);
+          return;
+        }
+        if (postScreenshot) {
+          mkdirSync(dirname(resolve(postScreenshot)), { recursive: true });
+          await page.screenshot({ path: resolve(postScreenshot), fullPage: postFullPage });
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result, screenshot: postScreenshot ? `📸 Screenshot saved: ${postScreenshot}` : null }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err.message }));
+      }
+    });
+  });
+
+  server.listen(port, '127.0.0.1', () => { console.log(`VP_READY:${port}`); });
+  process.on('SIGTERM', async () => { try { await browser.close(); } catch {} process.exit(0); });
+  process.on('SIGINT', async () => { try { await browser.close(); } catch {} process.exit(0); });
+  setInterval(() => {}, 60000);
+  await new Promise(() => {});
+}
+
+// ============================================================
+// CLI MODE
+// ============================================================
+
+function getSessionInfo() {
+  try { if (existsSync(sessionFile)) return JSON.parse(readFileSync(sessionFile, 'utf-8')); } catch {}
+  return null;
+}
+function saveSessionInfo(info) { writeFileSync(sessionFile, JSON.stringify(info, null, 2)); }
+function clearSession() { try { if (existsSync(sessionFile)) unlinkSync(sessionFile); } catch {} }
+
+async function isDaemonAlive(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'status', args: [] }),
+      signal: AbortSignal.timeout(2000),
+    });
+    return (await res.json()).ok;
+  } catch { return false; }
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, '127.0.0.1', () => { const port = srv.address().port; srv.close(() => resolve(port)); });
+    srv.on('error', reject);
+  });
+}
+
+async function startDaemon() {
+  const port = await findFreePort();
+  const child = spawn(process.execPath, [__filename, '__daemon', String(port), JSON.stringify(CONFIG)], {
+    detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('Daemon startup timeout')), 15000);
+    child.stdout.on('data', (data) => { if (data.toString().includes('VP_READY:')) { clearTimeout(timeout); resolve(); } });
+    child.stderr.on('data', (data) => { const err = data.toString(); if (err.includes('Error')) { clearTimeout(timeout); reject(new Error(`Daemon error: ${err.trim()}`)); } });
+    child.on('exit', (code) => { clearTimeout(timeout); reject(new Error(`Daemon exited with code ${code}`)); });
+  });
+  child.unref();
+  child.stdout.destroy();
+  child.stderr.destroy();
+  saveSessionInfo({ port, pid: child.pid, sessionName, browser: CONFIG.browser, startedAt: new Date().toISOString() });
+  return port;
+}
+
+async function getOrStartDaemon() {
+  const info = getSessionInfo();
+  if (info && info.port) { const alive = await isDaemonAlive(info.port); if (alive) return info.port; clearSession(); }
+  return await startDaemon();
+}
+
+async function sendCommand(port, action, cmdArgs, screenshot, isFullPage) {
+  const res = await fetch(`http://127.0.0.1:${port}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, args: cmdArgs, screenshot: screenshot || null, fullPage: isFullPage || false }),
+    signal: AbortSignal.timeout(CONFIG.timeout + 5000),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Unknown daemon error');
+  return data;
+}
+
+async function main() {
+  if (!command) {
+    console.log(`Visual Playwright v0.3.0 — Hybrid browser automation for Claude Code
+
+DAEMON ARCHITECTURE: Page context persists across all commands.
+
+Usage: node vp.mjs [--session name] <command> [args] [--screenshot path]
+
+Commands:
+  goto <url>              Navigate (SPA-aware)    click <selector>          Click element
+  fill <selector> <val>   Fill input              type <text>               Type keys
+  select <sel> <val>      Select option           scroll <dir> [px]         Scroll
+  wait <selector>         Wait for element        text [selector]           Get text
+  title                   Page title              url                       Current URL
+  eval <expr>             Run JS (persists!)      html [sel]                innerHTML
+  attrs <selector>        Element attributes      screenshot <path>         Screenshot
+  close                   Stop daemon             status                    Check daemon
+
+Selectors: CSS | text=Sign In | role=button[name="X"] | button:has-text('X')`);
+    process.exit(0);
+  }
+
+  if (command === 'close') {
+    const info = getSessionInfo();
+    if (info?.port) { try { await sendCommand(info.port, 'close', []); } catch {} }
+    clearSession();
+    console.log(`🔒 Session "${sessionName}" closed.`);
+    return;
+  }
+
+  if (command === 'status') {
+    const info = getSessionInfo();
+    if (info?.port && await isDaemonAlive(info.port)) {
+      console.log((await sendCommand(info.port, 'status', [])).result);
+    } else { console.log(`❌ Session "${sessionName}" is not active.`); }
+    return;
+  }
+
+  const port = await getOrStartDaemon();
+  try {
+    const data = await sendCommand(port, command, commandArgsRest, screenshotPath, fullPage);
+    if (data.result) console.log(data.result);
+    if (data.screenshot) console.log(data.screenshot);
   } catch (err) {
     console.error(`❌ Error: ${err.message}`);
     process.exit(1);
   }
 }
 
-handleCommand().catch(err => {
-  console.error(`❌ Fatal: ${err.message}`);
-  process.exit(1);
-});
+main().catch(err => { console.error(`❌ Fatal: ${err.message}`); process.exit(1); });
