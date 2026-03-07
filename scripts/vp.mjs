@@ -170,6 +170,22 @@ if (command === '__daemon') {
     await page.waitForTimeout(500);
   }
 
+  const CONSOLE_ICONS = { error: '🔴 ERROR', warning: '🟡 WARN', log: '🔵 LOG', info: '🔵 INFO', debug: '⚪ DEBUG' };
+
+  function formatConsoleMsg(m) {
+    const icon = CONSOLE_ICONS[m.type] || `⚪ ${m.type.toUpperCase()}`;
+    const loc = m.location?.url ? ` (${m.location.url.split('/').pop()}:${m.location.lineNumber})` : '';
+    return `${icon}: ${m.text}${loc}`;
+  }
+
+  function formatNetworkEntry(r) {
+    if (r.type === 'http_error') {
+      return `🔴 ${r.method} ${r.url} → ${r.status} ${r.statusText}`;
+    }
+    const reason = r.failure?.includes('CORS') || r.failure?.includes('cors') ? 'CORS blocked' : r.failure;
+    return `🔴 ${r.method} ${r.url} → ${reason}`;
+  }
+
   async function handleRequest(cmd) {
     const { action, args: cmdArgs } = cmd;
 
@@ -315,14 +331,13 @@ if (command === '__daemon') {
         const filtered = errorsOnly
           ? buf.filter(m => m.type === 'error' || m.type === 'warning')
           : buf;
-        if (clear) page._vpConsoleBuffer = [];
+        if (clear) {
+          page._vpConsoleBuffer = errorsOnly
+            ? buf.filter(m => m.type !== 'error' && m.type !== 'warning')
+            : [];
+        }
         if (filtered.length === 0) return '✅ No console messages';
-        const icons = { error: '🔴 ERROR', warning: '🟡 WARN', log: '🔵 LOG', info: '🔵 INFO', debug: '⚪ DEBUG' };
-        return filtered.map(m => {
-          const icon = icons[m.type] || `⚪ ${m.type.toUpperCase()}`;
-          const loc = m.location?.url ? ` (${m.location.url.split('/').pop()}:${m.location.lineNumber})` : '';
-          return `${icon}: ${m.text}${loc}`;
-        }).join('\n');
+        return filtered.map(formatConsoleMsg).join('\n');
       }
 
       case 'network': {
@@ -330,13 +345,7 @@ if (command === '__daemon') {
         const buf = page._vpNetworkBuffer || [];
         if (clear) page._vpNetworkBuffer = [];
         if (buf.length === 0) return '✅ No failed network requests';
-        return buf.map(r => {
-          if (r.type === 'http_error') {
-            return `🔴 ${r.method} ${r.url} → ${r.status} ${r.statusText}`;
-          }
-          const reason = r.failure?.includes('CORS') || r.failure?.includes('cors') ? 'CORS blocked' : r.failure;
-          return `🔴 ${r.method} ${r.url} → ${reason}`;
-        }).join('\n');
+        return buf.map(formatNetworkEntry).join('\n');
       }
 
       case 'errors': {
@@ -347,20 +356,12 @@ if (command === '__daemon') {
         }
         const parts = [];
         if (consoleBuf.length > 0) {
-          const icons = { error: '🔴 ERROR', warning: '🟡 WARN' };
           parts.push('── Console ──');
-          parts.push(...consoleBuf.map(m => {
-            const icon = icons[m.type] || m.type.toUpperCase();
-            const loc = m.location?.url ? ` (${m.location.url.split('/').pop()}:${m.location.lineNumber})` : '';
-            return `${icon}: ${m.text}${loc}`;
-          }));
+          parts.push(...consoleBuf.map(formatConsoleMsg));
         }
         if (networkBuf.length > 0) {
           parts.push('── Network ──');
-          parts.push(...networkBuf.map(r => {
-            if (r.type === 'http_error') return `🔴 ${r.method} ${r.url} → ${r.status} ${r.statusText}`;
-            return `🔴 ${r.method} ${r.url} → ${r.failure}`;
-          }));
+          parts.push(...networkBuf.map(formatNetworkEntry));
         }
         return parts.join('\n');
       }
