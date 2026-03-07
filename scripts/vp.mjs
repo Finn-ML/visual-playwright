@@ -122,6 +122,7 @@ if (command === '__daemon') {
           statusText: response.statusText(),
           timestamp: Date.now(),
         });
+        if (page._vpNetworkBuffer.length > 200) page._vpNetworkBuffer.shift();
       }
     });
     page.on('requestfailed', request => {
@@ -325,7 +326,6 @@ if (command === '__daemon') {
       }
 
       case 'network': {
-        const showAll = cmdArgs.includes('--all');
         const clear = cmdArgs.includes('--clear');
         const buf = page._vpNetworkBuffer || [];
         if (clear) page._vpNetworkBuffer = [];
@@ -735,7 +735,7 @@ Commands:
   url                     Current URL             eval <expr>               Run JS (persists!)
   html [sel]              innerHTML               attrs <selector>          Element attributes
   assert <type> <expect>  Validate (text/url/title/element)
-  console [--errors] [--clear]  Browser console       network [--all] [--clear]   Failed requests
+  console [--errors] [--clear]  Browser console       network [--clear]            Failed requests
   errors                        Quick error check
   reload                  Reload page             screenshot <path>         Screenshot
   upload <sel> <file...>  Upload file(s)            stock <query> [path]    Pexels stock photo
